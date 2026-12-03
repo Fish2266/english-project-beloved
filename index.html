@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>English Project Model</title>
+<style>
+  /* Full-bleed 3D canvas; one thin progress bar while loading, nothing else. */
+  :root { --bg: #1b1d22; --bar: #c9b48a; color-scheme: dark; }
+  html, body { height: 100%; margin: 0; }
+  body { background: var(--bg); overflow: hidden; touch-action: none; }
+  canvas { display: block; width: 100%; height: 100%; outline: none; }
+  #bar { position: fixed; left: 0; top: env(safe-area-inset-top, 0px); height: 3px; width: 0; background: var(--bar); transition: width .2s, opacity .4s; z-index: 2; }
+</style>
+</head>
+<body>
+<div id="bar"></div>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+const bar = document.getElementById('bar');
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x1b1d22);
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 0.6));
+
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.01, 1000);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.screenSpacePanning = true;
+
+const draco = new DRACOLoader().setDecoderPath('./draco/');
+const loader = new GLTFLoader().setDRACOLoader(draco);
+// Leaves: keep the baked leaf detail as brightness, recolour it with the brown
+// from the Blender Mix node (the bake came out green from the translucent layer).
+function browningLeaves(m) {
+  m.color.setRGB(0.15, 0.065, 0.025); // brown close to the Blender Mix colour, less orange once lit
+  m.onBeforeCompile = (sh) => {
+    sh.fragmentShader = sh.fragmentShader.replace('#include <map_fragment>', `
+      vec4 leafTex = texture2D( map, vMapUv );
+      float leafLum = dot( leafTex.rgb, vec3( 0.2126, 0.7152, 0.0722 ) );
+      diffuseColor.rgb *= vec3( leafLum / 0.12 );`);
+  };
+  m.needsUpdate = true;
+}
+
+// Water: glassy, refractive surface with moving ripples, close to the Blender
+// glass-style water instead of the flat baked colour.
+function rippleNormalMap(size = 256) {
+  const c = document.createElement('canvas'); c.width = c.height = size;
+  const ctx = c.getContext('2d'); const img = ctx.createImageData(size, size);
+  const waves = [];
+  for (let i = 0; i < 14; i++) waves.push([1 + (i * 7) % 9, 1 + (i * 5) % 11, Math.random() * 6.283, 1 / (1 + i * 0.35)]);
+  const h = (x, y) => waves.reduce((s, [a, b, p, amp]) => s + amp * Math.sin(6.283 * (a * x + b * y) + p), 0);
+  const e = 1 / size;
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    const u = x / size, v = y / size;
+    const dx = h(u + e, v) - h(u - e, v), dy = h(u, v + e) - h(u, v - e);
+    const n = new THREE.Vector3(-dx * 0.6, -dy * 0.6, 1).normalize();
+    const i = (y * size + x) * 4;
+    img.data[i] = (n.x * 0.5 + 0.5) * 255; img.data[i + 1] = (n.y * 0.5 + 0.5) * 255;
+    img.data[i + 2] = (n.z * 0.5 + 0.5) * 255; img.data[i + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(6, 6);
+  return t;
+}
+const waterNormals = rippleNormalMap();
+const waterNormals2 = waterNormals.clone(); waterNormals2.repeat.set(11, 11);
+const water = new THREE.MeshPhysicalMaterial({
+  color: new THREE.Color().setRGB(0.12, 0.43, 0.58), // Blender viewport colour of "Pool Water 02"
+  roughness: 0.04, metalness: 0, ior: 1.33,
+  transmission: 0.75, thickness: 0.6,
+  attenuationColor: new THREE.Color().setRGB(0.05, 0.35, 0.45), attenuationDistance: 1.2,
+  clearcoat: 1, clearcoatRoughness: 0.03,
+  normalMap: waterNormals, normalScale: new THREE.Vector2(0.35, 0.35),
+  clearcoatNormalMap: waterNormals2, clearcoatNormalScale: new THREE.Vector2(0.25, 0.25),
+  envMapIntensity: 1.3, side: THREE.DoubleSide,
+});
+
+const onLoad = (gltf) => {
+  const root = gltf.scene;
+  // Blender exports many materials as "blended"; that skips the depth test and
+  // lets far objects draw over near ones. Keep depth writes on, and use a hard
+  // alpha cutout for textured see-through parts (eyelashes, sails, leaves).
+  root.traverse((o) => {
+    if (!o.isMesh) return;
+    const name = o.material && o.material.name;
+    if (name === 'Icosphere_baked') { browningLeaves(o.material); return; }
+    if (name === 'Plane_baked' || name === 'Torus_baked') { o.material = water; return; }
+    for (const m of [].concat(o.material)) {
+      if (!m.transparent) continue;
+      if (m.map && m.opacity >= 0.99) { m.transparent = false; m.alphaTest = 0.5; }
+      m.depthWrite = true;
+    }
+  });
+  scene.add(root);
+  const box = new THREE.Box3().setFromObject(root);
+  const size = box.getSize(new THREE.Vector3()).length();
+  const center = box.getCenter(new THREE.Vector3());
+  controls.target.copy(center);
+  camera.position.copy(center).add(new THREE.Vector3(0.6, 0.35, 0.8).multiplyScalar(size * 0.75));
+  camera.near = size / 500; camera.far = size * 20; camera.updateProjectionMatrix();
+  controls.maxDistance = size * 4;
+  controls.update();
+  bar.style.width = '100%'; bar.style.opacity = '0';
+};
+const onError = (err) => { console.error(err); bar.style.background = '#c0504d'; bar.style.width = '100%'; };
+
+(async () => {
+  const res = await fetch('./model.glb');
+  const total = +res.headers.get('content-length') || 9169776;
+  const reader = res.body.getReader(); const parts = []; let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read(); if (done) break;
+    parts.push(value); got += value.length;
+    bar.style.width = Math.min(95, 100 * got / total) + '%';
+  }
+  loader.parse(await new Blob(parts).arrayBuffer(), './', onLoad, onError);
+})().catch(onError);
+
+// WASD / arrow keys slide the view; Q/E move down/up.
+const keys = new Set();
+addEventListener('keydown', (e) => keys.add(e.code));
+addEventListener('keyup', (e) => keys.delete(e.code));
+addEventListener('blur', () => keys.clear());
+const fwd = new THREE.Vector3(), right = new THREE.Vector3(), move = new THREE.Vector3();
+const clock = new THREE.Clock();
+
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.1);
+  waterNormals.offset.x += dt * 0.012; waterNormals.offset.y += dt * 0.007;
+  waterNormals2.offset.x -= dt * 0.009; waterNormals2.offset.y += dt * 0.011;
+  move.set(0, 0, 0);
+  camera.getWorldDirection(fwd); fwd.y = 0; fwd.normalize();
+  right.crossVectors(fwd, camera.up).normalize();
+  if (keys.has('KeyW') || keys.has('ArrowUp')) move.add(fwd);
+  if (keys.has('KeyS') || keys.has('ArrowDown')) move.sub(fwd);
+  if (keys.has('KeyD') || keys.has('ArrowRight')) move.add(right);
+  if (keys.has('KeyA') || keys.has('ArrowLeft')) move.sub(right);
+  if (keys.has('KeyE')) move.y += 1;
+  if (keys.has('KeyQ')) move.y -= 1;
+  if (move.lengthSq()) {
+    move.normalize().multiplyScalar(camera.position.distanceTo(controls.target) * 0.8 * dt);
+    camera.position.add(move); controls.target.add(move);
+  }
+  controls.update();
+  renderer.render(scene, camera);
+});
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
